@@ -2,10 +2,12 @@ import { execFile, execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +19,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import { getFullAccessConfig } from "./daemon-e2e/agent-configs.js";
 import { createWorktree } from "../utils/worktree.js";
 import { readPaseoWorktreeMetadata } from "../utils/worktree-metadata.js";
+import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import {
   createDaemonTestContext,
   DaemonClient,
@@ -520,6 +523,76 @@ test("archiving the last reference to a worktree removes it from disk regardless
     })
     .toBe(false);
   await expect.poll(() => existsSync(deleteDir), { timeout: 10000, interval: 100 }).toBe(false);
+}, 60000);
+
+test("archive keeps the checkout until its active provider can close", async () => {
+  let closeRefused = true;
+  const { client, cleanup } = await createDaemonTestContext({
+    agentClients: createTestAgentClients({
+      closeSession: async () => {
+        if (closeRefused) throw new Error("Provider close was not confirmed");
+      },
+    }),
+  });
+  try {
+    const repoDir = createGitRepo();
+    const donorDirectory = path.join(repoDir, "dependency-source");
+    const donor = path.join(donorDirectory, "package-marker");
+    const sibling = path.join(path.dirname(repoDir), "unrelated-checkout");
+    mkdirSync(donorDirectory);
+    writeFileSync(donor, "shared dependency\n");
+    execFileSync("git", ["worktree", "add", "-b", "unrelated", sibling], { cwd: repoDir });
+    const unrelated = path.join(sibling, "unrelated-file");
+    writeFileSync(unrelated, "unrelated work\n");
+    symlinkSync(donorDirectory, path.join(sibling, "shared-dependencies"), "junction");
+
+    const created = await client.createWorkspace({
+      source: { kind: "worktree", cwd: repoDir, worktreeSlug: "close-refused", baseBranch: "main" },
+    });
+    const workspace = created.workspace;
+    if (!workspace?.workspaceDirectory) {
+      throw new Error(created.error ?? "Failed to create worktree workspace");
+    }
+    const worktreePath = workspace.workspaceDirectory;
+    symlinkSync(donorDirectory, path.join(worktreePath, "shared-dependencies"), "junction");
+    await client.createAgent({
+      ...getFullAccessConfig("codex"),
+      cwd: worktreePath,
+      workspaceId: workspace.id,
+    });
+
+    const byWorkspace = await client.archiveWorkspace(workspace.id);
+    expect(byWorkspace.error).toBe("Workspace archive could not be completed");
+    const byWorktree = await client.archivePaseoWorktree({ worktreePath, scope: "worktree" });
+    expect(byWorktree.success).toBe(false);
+    expect(byWorktree.error?.message).toBe(byWorkspace.error);
+    expect((await client.fetchWorkspaces()).entries.map((entry) => entry.id)).toContain(
+      workspace.id,
+    );
+    expect(existsSync(worktreePath)).toBe(true);
+
+    closeRefused = false;
+    const retry = await client.archiveWorkspace(workspace.id);
+    expect(retry.error).toBeNull();
+    expect(existsSync(worktreePath)).toBe(false);
+    const checkouts = execFileSync("git", ["worktree", "list", "--porcelain", "-z"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    })
+      .split("\0")
+      .filter((field) => field.startsWith("worktree "))
+      .map((field) => path.resolve(field.slice("worktree ".length)));
+    expect(checkouts).not.toContain(path.resolve(worktreePath));
+    expect(checkouts).toContain(path.resolve(sibling));
+    expect(readFileSync(donor, "utf8")).toBe("shared dependency\n");
+    expect(readFileSync(path.join(sibling, "shared-dependencies", "package-marker"), "utf8")).toBe(
+      "shared dependency\n",
+    );
+    expect(readFileSync(unrelated, "utf8")).toBe("unrelated work\n");
+  } finally {
+    closeRefused = false;
+    await cleanup();
+  }
 }, 60000);
 
 test.skipIf(process.platform === "win32")(

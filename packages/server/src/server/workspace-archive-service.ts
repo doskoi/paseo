@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import type { Logger } from "pino";
 
 import type { AgentManager } from "./agent/agent-manager.js";
-import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
+import type { AgentStorage } from "./agent/agent-storage.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import type { ForgeService } from "../services/forge-service.js";
 import {
@@ -78,7 +78,10 @@ export interface ArchiveDependencies {
 export interface KillTerminalsForWorkspaceDependencies {
   detachTerminalStream?: (terminalId: string, options: { emitExit: boolean }) => void;
   sessionLogger: Logger;
-  terminalManager: TerminalManager | null;
+  terminalManager: Pick<
+    TerminalManager,
+    "getUnavailableError" | "listDirectories" | "getTerminals" | "killTerminalAndWait"
+  > | null;
 }
 
 export type ArchiveScope =
@@ -89,9 +92,6 @@ export interface ArchiveResult {
   archivedAgentIds: string[];
   archivedWorkspaceIds: string[];
   removedDirectory: boolean;
-  // Set when the record archived but its worktree directory was left on
-  // disk because no ownership proof held for it. The directory is never
-  // deleted in that case; the path and reason surface here and in the log.
   directoryLeftBehind?: { path: string; reason: string };
 }
 
@@ -202,8 +202,15 @@ async function archiveByScopeWithPriority(
     const target = await resolveArchiveTarget(dependencies, request.scope);
     const targetWorkspaceIds = target.workspaceIds;
 
-    await stopWorkspaceSetups(dependencies, target.setupWorkspaceIds, request.requestId);
+    const setupFailures = await stopWorkspaceSetups(
+      dependencies,
+      target.setupWorkspaceIds,
+      request.requestId,
+    );
     checkpoint();
+    if (setupFailures.length > 0) {
+      throw new AggregateError(setupFailures, "Workspace setup did not stop");
+    }
 
     if (targetWorkspaceIds.length > 0) {
       dependencies.markWorkspaceArchiving(targetWorkspaceIds, new Date().toISOString());
@@ -239,7 +246,15 @@ async function archiveByScopeWithPriority(
         }
       }
 
-      if (target.backing !== null) {
+      if (archivedWorkspaceIds.length !== targetWorkspaceIds.length) {
+        const reason = "Workspace archive could not be completed";
+        if (request.scope.kind === "workspace") {
+          throw new Error(reason);
+        }
+        if (target.backing) {
+          directoryLeftBehind = { path: target.backing.path, reason };
+        }
+      } else if (target.backing !== null) {
         const removal = await maybeRemoveDirectory(
           dependencies,
           { requestId: request.requestId, checkpoint },
@@ -407,21 +422,24 @@ async function stopWorkspaceSetups(
   dependencies: ArchiveDependencies,
   workspaceIds: string[],
   requestId: string,
-): Promise<void> {
+): Promise<unknown[]> {
   if (!dependencies.stopWorkspaceSetup) {
-    return;
+    return [];
   }
   const results = await Promise.allSettled(
-    workspaceIds.map((workspaceId) => dependencies.stopWorkspaceSetup!(workspaceId)),
+    workspaceIds.map(async (workspaceId) => dependencies.stopWorkspaceSetup!(workspaceId)),
   );
+  const failures: unknown[] = [];
   for (const [index, result] of results.entries()) {
-    if (result?.status === "rejected") {
+    if (result.status === "rejected") {
+      failures.push(result.reason);
       dependencies.sessionLogger?.warn(
         { err: result.reason, workspaceId: workspaceIds[index], requestId },
-        "Failed to stop workspace setup during archive; continuing",
+        "Failed to stop workspace setup during archive",
       );
     }
   }
+  return failures;
 }
 
 async function resolveWorkspaceBackingDirectory(
@@ -521,15 +539,13 @@ async function archiveTargetRecords(
         workspaceId,
         options.archivedAt,
       );
-      // Agents and terminals are down, the record is not: an abort here leaves the workspace
-      // listed, and cancellation restores agents carrying this operation stamp.
       options.checkpoint();
       await dependencies.archiveWorkspaceRecord(workspaceId, options.archivedAt);
       return { workspaceId, agents: contents };
     }),
   );
 
-  for (const result of results) {
+  for (const [index, result] of results.entries()) {
     if (result.status === "fulfilled") {
       archivedWorkspaceIds.push(result.value.workspaceId);
       for (const agentId of result.value.agents) {
@@ -539,8 +555,12 @@ async function archiveTargetRecords(
       throw result.reason;
     } else {
       dependencies.sessionLogger?.warn(
-        { err: result.reason, requestId: options.requestId },
-        "archiveByScope workspace teardown failed; continuing",
+        {
+          err: result.reason,
+          workspaceId: targetWorkspaceIds[index],
+          requestId: options.requestId,
+        },
+        "Workspace archive failed",
       );
     }
   }
@@ -751,16 +771,7 @@ export async function archiveWorkspaceContents(
     archivedAgents.add(agent.id);
   }
 
-  let storedRecords: StoredAgentRecord[] = [];
-  try {
-    storedRecords = await dependencies.agentStorage.listByWorkspace(workspaceId);
-  } catch (error) {
-    dependencies.sessionLogger?.warn(
-      { err: error, workspaceId },
-      "Failed to list stored agents during workspace archive; continuing",
-    );
-  }
-  const matchingStoredRecords = storedRecords;
+  const matchingStoredRecords = await dependencies.agentStorage.listByWorkspace(workspaceId);
   for (const record of matchingStoredRecords) {
     archivedAgents.add(record.id);
   }
@@ -771,31 +782,35 @@ export async function archiveWorkspaceContents(
       ...matchingStoredRecords.filter((record) => !record.archivedAt).map((record) => record.id),
     ]),
   ];
-  const [agentResults, [terminalResult]] = await Promise.all([
-    Promise.allSettled(
-      agentIdsToArchive.map((agentId) =>
-        dependencies.agentManager.getAgent(agentId)
-          ? dependencies.agentManager.archiveAgent(agentId, archivedAt)
-          : dependencies.agentManager.archiveSnapshot(agentId, archivedAt),
-      ),
+  const [terminalResult, ...agentResults] = await Promise.allSettled([
+    Promise.resolve().then(() => dependencies.killTerminalsForWorkspace(workspaceId)),
+    ...agentIdsToArchive.map(async (agentId) =>
+      dependencies.agentManager.getAgent(agentId)
+        ? dependencies.agentManager.archiveAgent(agentId, archivedAt)
+        : dependencies.agentManager.archiveSnapshot(agentId, archivedAt),
     ),
-    Promise.allSettled([dependencies.killTerminalsForWorkspace(workspaceId)]),
   ]);
 
+  const failures: unknown[] = [];
   for (const [index, result] of agentResults.entries()) {
     const agentId = agentIdsToArchive[index]!;
     if (result.status === "rejected") {
+      failures.push(result.reason);
       dependencies.sessionLogger?.warn(
         { err: result.reason, workspaceId, agentId },
-        "Workspace archive teardown step failed; continuing",
+        "Agent archive failed",
       );
     }
   }
   if (terminalResult?.status === "rejected") {
+    failures.push(terminalResult.reason);
     dependencies.sessionLogger?.warn(
       { err: terminalResult.reason, workspaceId },
-      "Workspace archive teardown step failed; continuing",
+      "Workspace terminal shutdown failed",
     );
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "Workspace shutdown did not complete");
   }
 
   return archivedAgents;
@@ -835,35 +850,33 @@ export async function killTerminalsForWorkspace(
   if (!terminalManager) {
     return;
   }
+  const unavailable = terminalManager.getUnavailableError?.();
+  if (unavailable) throw unavailable;
 
-  const terminalIds: string[] = [];
-  const terminalLists = await Promise.all(
-    terminalManager.listDirectories().map(async (terminalCwd) => {
-      try {
-        return await terminalManager.getTerminals(terminalCwd, { workspaceId });
-      } catch (error) {
-        dependencies.sessionLogger.warn(
-          { err: error, cwd: terminalCwd },
-          "Failed to enumerate workspace terminals during archive",
-        );
-        return [];
-      }
-    }),
+  const directories = terminalManager.listDirectories();
+  const terminalLists = await Promise.allSettled(
+    directories.map(async (cwd) => terminalManager.getTerminals(cwd, { workspaceId })),
   );
-  for (const terminals of terminalLists) {
-    for (const terminal of terminals) {
+  const failures: unknown[] = [];
+  const terminalIds = new Set<string>();
+  for (const [index, result] of terminalLists.entries()) {
+    if (result.status === "rejected") {
+      failures.push(result.reason);
+      dependencies.sessionLogger.warn(
+        { err: result.reason, cwd: directories[index] },
+        "Failed to enumerate workspace terminals during archive",
+      );
+      continue;
+    }
+    for (const terminal of result.value) {
       if (terminal.workspaceId === workspaceId) {
-        terminalIds.push(terminal.id);
+        terminalIds.add(terminal.id);
       }
     }
   }
 
-  if (terminalIds.length === 0) {
-    return;
-  }
-
-  await Promise.allSettled(
-    terminalIds.map(async (terminalId) => {
+  await Promise.all(
+    [...terminalIds].map(async (terminalId) => {
       try {
         dependencies.detachTerminalStream?.(terminalId, { emitExit: true });
         await terminalManager.killTerminalAndWait(terminalId, {
@@ -871,13 +884,17 @@ export async function killTerminalsForWorkspace(
           forceTimeoutMs: 1500,
         });
       } catch (error) {
+        failures.push(error);
         dependencies.sessionLogger.warn(
           { err: error, terminalId },
-          "Terminal kill escalation failed during archive; proceeding anyway",
+          "Terminal shutdown failed during archive",
         );
       }
     }),
   );
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "Workspace terminals did not stop");
+  }
 }
 
 // Archiving the last workspace of a project leaves the project record active.

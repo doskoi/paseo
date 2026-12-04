@@ -113,9 +113,9 @@ export type ArchiveCommandResult =
     }
   | {
       ok: false;
-      code: "NOT_ALLOWED";
+      code: "NOT_ALLOWED" | "UNKNOWN";
       message: string;
-      removedAgents: [];
+      removedAgents: string[];
     };
 
 export async function archiveCommand(
@@ -144,6 +144,14 @@ export async function archiveCommand(
       requestId: input.requestId,
     });
 
+    if (result.directoryLeftBehind) {
+      return {
+        ok: false,
+        code: "UNKNOWN",
+        message: result.directoryLeftBehind.reason,
+        removedAgents: result.archivedAgentIds,
+      };
+    }
     return {
       ok: true,
       removedAgents: result.archivedAgentIds,

@@ -20,6 +20,7 @@ import type { WorkspaceGitService } from "./workspace-git-service.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import {
   archiveByScope,
+  killTerminalsForWorkspace,
   unarchiveWorkspaceAgents,
   type ActiveWorkspaceRef,
   type ArchiveDependencies,
@@ -286,6 +287,103 @@ describe("archiveByScope", () => {
       removedDirectory: true,
     });
     expect(existsSync(worktree.worktreePath)).toBe(false);
+  });
+
+  test("waits for accepted shutdown work before reporting an agent close failure", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "agent-close-failure");
+    const workspaceId = "ws-agent-close-failure";
+    const deps = createArchiveDeps({
+      paseoHome,
+      activeWorkspaces: [{ workspaceId, cwd: worktree.worktreePath, kind: "worktree" }],
+    });
+    const agent = { id: "running-agent", workspaceId } as ManagedAgent;
+    deps.agentManager.listAgents = () => [agent];
+    deps.agentManager.getAgent = () => agent;
+    const archiveAgent = vi.fn<ArchiveDependencies["agentManager"]["archiveAgent"]>();
+    archiveAgent.mockRejectedValueOnce(new Error("agent close failed"));
+    archiveAgent.mockResolvedValue({ archivedAt: new Date().toISOString() });
+    deps.agentManager.archiveAgent = archiveAgent;
+
+    const terminalClose = gate();
+    deps.killTerminalsForWorkspace = async () => {
+      terminalClose.reach();
+      await terminalClose.wait;
+    };
+    const request = {
+      scope: { kind: "workspace", workspaceId },
+      requestId: "req-agent-close-failure",
+    } as const;
+    let settled = false;
+    const archive = archiveByScope(deps, request).finally(() => {
+      settled = true;
+    });
+    const failed = expect(archive).rejects.toThrow("Workspace archive could not be completed");
+    try {
+      await Promise.race([
+        terminalClose.reached,
+        archive.then(() => {
+          throw new Error("Archive finished before terminal shutdown");
+        }),
+      ]);
+      expect(settled).toBe(false);
+      expect(existsSync(worktree.worktreePath)).toBe(true);
+    } finally {
+      terminalClose.open();
+    }
+    await failed;
+    expect(deps.activeWorkspaces.map((workspace) => workspace.workspaceId)).toEqual([workspaceId]);
+    expect(existsSync(worktree.worktreePath)).toBe(true);
+
+    const retried = await archiveByScope(deps, { ...request, requestId: "req-agent-close-retry" });
+    assertArchiveResult(retried, { archivedWorkspaceIds: [workspaceId], removedDirectory: true });
+    expect(existsSync(worktree.worktreePath)).toBe(false);
+    expect(existsSync(repoDir)).toBe(true);
+  });
+
+  test.each([
+    ["setup", "Workspace setup did not stop"],
+    ["agent inventory", "Workspace archive could not be completed"],
+    ["terminal inventory", "Workspace archive could not be completed"],
+  ])("keeps the checkout when %s is unavailable", async (unavailable, expectedError) => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "unconfirmed-workspace");
+    const workspaceId = "ws-unconfirmed-workspace";
+    const deps = createArchiveDeps({
+      paseoHome,
+      activeWorkspaces: [{ workspaceId, cwd: worktree.worktreePath, kind: "worktree" }],
+    });
+    const error = new Error(`${unavailable} failed`);
+    if (unavailable === "setup") {
+      deps.stopWorkspaceSetup = vi.fn().mockRejectedValue(error);
+    } else if (unavailable === "agent inventory") {
+      deps.agentStorage.listByWorkspace = vi.fn().mockRejectedValue(error);
+    } else {
+      deps.killTerminalsForWorkspace = () =>
+        killTerminalsForWorkspace(
+          {
+            terminalManager: {
+              getUnavailableError: () => error,
+              listDirectories: () => [],
+              getTerminals: async () => [],
+              killTerminalAndWait: async () => {},
+            },
+            sessionLogger: createLogger(),
+          },
+          workspaceId,
+        );
+    }
+    await expect(
+      archiveByScope(deps, {
+        scope: { kind: "workspace", workspaceId },
+        requestId: "req-unconfirmed-workspace",
+      }),
+    ).rejects.toThrow(expectedError);
+
+    expect(deps.activeWorkspaces.map((workspace) => workspace.workspaceId)).toEqual([workspaceId]);
+    expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
   test("workspace scope archives the record but leaves a plugin-placed directory whose marker is gone", async () => {
@@ -1158,6 +1256,10 @@ describe("archiveByScope", () => {
     expect(result.archivedWorkspaceIds).toEqual([workspaceB]);
     expect(result.archivedWorkspaceIds).not.toContain(workspaceA);
     expect(result.removedDirectory).toBe(false);
+    expect(result.directoryLeftBehind).toEqual({
+      path: worktree.worktreePath,
+      reason: "Workspace archive could not be completed",
+    });
     expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
